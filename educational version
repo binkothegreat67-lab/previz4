@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PreViz 4.0 — Open Educational Edition</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; display: flex; }
+        #sidebar { width: 300px; padding: 10px; background: #f0f0f0; overflow-y: auto; }
+        #main { flex: 1; display: flex; flex-direction: column; align-items: center; }
+        canvas { border: 1px solid #ccc; }
+        .section { margin-bottom: 10px; }
+        .tooltip { position: relative; display: inline-block; }
+        .tooltip .tooltiptext { visibility: hidden; width: 200px; background: #fff; border: 1px solid #ccc; padding: 5px; position: absolute; z-index: 1; }
+        .tooltip:hover .tooltiptext { visibility: visible; }
+    </style>
+</head>
+<body>
+    <div id="sidebar">
+        <h3>PreViz 4.0 — Open Ed.</h3>
+        <div class="section">
+            <h4>📷 Camera</h4>
+            <label>Focal Length (mm): <input type="range" id="focalLength" min="12" max="135" step="1" value="24"></label>
+            <span id="fovDisplay"></span>
+            <label>Pan (°): <input type="range" id="pan" min="-45" max="45" step="1" value="0"></label>
+            <label>Dolly (from Wall 4): <input type="range" id="dolly" min="0.5" max="9" step="0.5" value="3"></label>
+        </div>
+        <div class="section">
+            <h4>📹 Video Specs</h4>
+            <label>FPS: <select id="fps"><option value="24">24</option><option value="30">30</option><option value="60">60</option></select></label>
+            <span id="shutterDisplay"></span>
+            <label>ISO: <input type="range" id="iso" min="100" max="6400" step="100" value="800"></label>
+            <label>ND Stops: <input type="range" id="nd" min="0" max="10" step="1" value="0"></label>
+            <span id="fstopDisplay"></span>
+        </div>
+        <div class="section">
+            <h4>💡 Lights</h4>
+            <div>Key Intensity (%): <input type="range" id="keyIntensity" min="0" max="100" value="80"></div>
+            <div>Key Kelvin: <input type="range" id="keyKelvin" min="2000" max="10000" step="100" value="5600"></div>
+            <div>Key X Pos: <input type="range" id="keyX" min="0.5" max="8.5" step="0.5" value="6.7"></div>
+            <div>Fill On: <input type="checkbox" id="fillOn" checked></div>
+            <div>Fill Intensity (%): <input type="range" id="fillIntensity" min="0" max="100" value="40"></div>
+            <div>Fill Kelvin: <input type="range" id="fillKelvin" min="2000" max="10000" step="100" value="5600"></div>
+            <div>Back On: <input type="checkbox" id="backOn" checked></div>
+            <div>Back Intensity (%): <input type="range" id="backIntensity" min="0" max="100" value="60"></div>
+            <div>Back Kelvin: <input type="range" id="backKelvin" min="2000" max="10000" step="100" value="5600"></div>
+            <span id="ratioDisplay"></span>
+            <button onclick="autoBalanceLights()">Auto-Balance to 3:1</button>
+        </div>
+        <div class="section">
+            <h4>🎭 Talent</h4>
+            <label>Name: <input type="text" id="talentName" value="Actor"></label>
+            <label>X Pos: <input type="range" id="talentX" min="0.5" max="8.5" step="0.5" value="4.6"></label>
+            <label>Y Pos: <input type="range" id="talentY" min="0.5" max="5.5" step="0.5" value="3.0"></label>
+        </div>
+        <div class="section">
+            <h4>Stage</h4>
+            <label>Units: <select id="units"><option value="m">Metric (m)</option><option value="ft">Imperial (ft)</option></select></label>
+            <label>Width: <input type="number" id="stageWidth" value="9.1" step="0.1"></label>
+            <label>Depth: <input type="number" id="stageDepth" value="6.1" step="0.1"></label>
+        </div>
+        <button onclick="exportJSON()">Export JSON</button>
+    </div>
+    <div id="main">
+        <canvas id="floorPlan" width="800" height="600"></canvas>
+        <div id="tips">Hover elements for tips.</div>
+    </div>
+
+    <script>
+        // Defaults (metric for global ethos)
+        let state = {
+            units: 'm',
+            stage: { width: 9.1, depth: 6.1 },
+            camera: { focalLength: 24, sensorWidth: 36, pan: 0, dolly: 3 },  // mm, full-frame
+            video: { fps: 24, iso: 800, nd: 0 },
+            lights: {
+                key: { intensity: 80, kelvin: 5600, pos: { x: 6.7, y: 0.9 } },
+                fill: { on: true, intensity: 40, kelvin: 5600, pos: { x: 1.2, y: 4.9 } },  // Upper left
+                back: { on: true, intensity: 60, kelvin: 5600, pos: { x: 4.55, y: 5.5 } }  // Center back
+            },
+            talent: { name: 'Actor', pos: { x: 4.6, y: 3.0 } }
+        };
+
+        // Conversion helpers
+        function toFt(m) { return m / 0.3048; }
+        function toM(ft) { return ft * 0.3048; }
+        function convertDist(d) { return state.units === 'm' ? d : toFt(d); }
+
+        // Physics: FOV (optics)
+        function calculateFOV() {
+            return 2 * Math.atan(state.camera.sensorWidth / (2 * state.camera.focalLength)) * (180 / Math.PI);
+        }
+
+        // Physics: Intensity at point (inverse square)
+        function calculateIntensityAtPoint(light, talentPos) {
+            if (!light.on) return 0;
+            const dist = Math.hypot(talentPos.x - light.pos.x, talentPos.y - light.pos.y) || 0.1;  // Avoid div0
+            return light.intensity / (dist ** 2);
+        }
+
+        // Cinematic: Ratio
+        function calculateRatio(keyInt, fillInt) {
+            if (fillInt <= 0) return '∞:1 — Maximum contrast';
+            const r = keyInt / fillInt;
+            if (r < 1.2) return '1:1 — Flat';
+            if (r < 2.5) return '2:1 — Soft';
+            if (r < 3.5) return '3:1 — Classic';
+            if (r < 5) return '4:1 — Dramatic';
+            return '16:1 — Noir';
+        }
+
+        // Exposure: Simplified EV-based f-stop suggestion (baseline: f/5.6 at ISO800, 1/48s, ND0, key100%)
+        function calculateFstop(keyInt, iso, shutterDenom, nd) {
+            if (keyInt <= 0) return '---';
+            let adj = Math.log2(keyInt / 100) + Math.log2(iso / 800) + Math.log2(48 / shutterDenom) - nd;
+            const fstops = [1.0, 1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11, 16, 22];
+            let idx = Math.round(5 + adj);  // Base f/5.6 index 5
+            idx = Math.max(0, Math.min(fstops.length - 1, idx));
+            return `f/${fstops[idx]}`;
+        }
+
+        // Kelvin to color (approx)
+        function kelvinToColor(k) {
+            if (k < 2700) return '#FF5500';
+            if (k < 3200) return '#FF8040';
+            if (k < 4000) return '#FFB347';
+            if (k < 4300) return '#FFD580';
+            if (k < 5600) return '#FFE8C0';
+            if (k < 6500) return '#FFF3DC';
+            if (k < 7500) return '#EEF5FF';
+            if (k < 10000) return '#D5E8FF';
+            return '#B8D5FF';
+        }
+
+        // Draw floor plan on canvas
+        function drawFloorPlan() {
+            const canvas = document.getElementById('floorPlan');
+            const ctx = canvas.getContext('2d');
+            const W = state.stage.width, H = state.stage.depth;
+            const scale = Math.min(800 / (W + 2), 600 / (H + 2));  // Fit canvas
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Stage floor
+            ctx.fillStyle = '#FAF8F4';
+            ctx.strokeStyle = '#8B7355';
+            ctx.lineWidth = 4;
+            ctx.fillRect(20, 20, W * scale, H * scale);
+            ctx.strokeRect(20, 20, W * scale, H * scale);
+
+            // Grid
+            ctx.strokeStyle = '#E0D8C8';
+            ctx.lineWidth = 1;
+            for (let x = 1; x < W; x++) {
+                ctx.beginPath();
+                ctx.moveTo(20 + x * scale, 20);
+                ctx.lineTo(20 + x * scale, 20 + H * scale);
+                ctx.stroke();
+            }
+            for (let y = 1; y < H; y++) {
+                ctx.beginPath();
+                ctx.moveTo(20, 20 + y * scale);
+                ctx.lineTo(20 + W * scale, 20 + y * scale);
+                ctx.stroke();
+            }
+
+            // Walls/labels (simplified)
+            ctx.strokeStyle = '#888';
+            ctx.setLineDash([5, 5]);
+            ctx.beginPath();
+            ctx.moveTo(20, 20 + H * scale);
+            ctx.lineTo(20 + W * scale, 20 + H * scale);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Camera
+            const camX = W / 2, camY = state.camera.dolly;
+            const fov = calculateFOV();
+            const panRad = state.camera.pan * Math.PI / 180;
+            const fovHalf = fov / 2 * Math.PI / 180;
+            const coneLen = Math.min(5, H - camY);
+            ctx.fillStyle = 'rgba(60,90,200,0.1)';
+            ctx.beginPath();
+            ctx.moveTo(20 + camX * scale, 20 + (H - camY) * scale);  // Invert Y for canvas
+            const leftX = camX + coneLen * Math.sin(panRad + fovHalf);
+            const leftY = camY + coneLen * Math.cos(panRad + fovHalf);
+            ctx.lineTo(20 + leftX * scale, 20 + (H - leftY) * scale);
+            const rightX = camX + coneLen * Math.sin(panRad - fovHalf);
+            const rightY = camY + coneLen * Math.cos(panRad - fovHalf);
+            ctx.lineTo(20 + rightX * scale, 20 + (H - rightY) * scale);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = '#1E3A8A';
+            ctx.fillRect(20 + (camX - 0.2) * scale, 20 + (H - camY - 0.2) * scale, 0.4 * scale, 0.4 * scale);
+            ctx.font = '12px Arial';
+            ctx.fillStyle = '#000';
+            ctx.fillText('📷', 20 + camX * scale, 20 + (H - camY) * scale);
+
+            // Talent
+            const tx = state.talent.pos.x, ty = state.talent.pos.y;
+            ctx.strokeStyle = '#CC0000';
+            ctx.beginPath();
+            ctx.moveTo(20 + (tx - 0.4) * scale, 20 + (H - ty) * scale);
+            ctx.lineTo(20 + (tx + 0.4) * scale, 20 + (H - ty) * scale);
+            ctx.moveTo(20 + tx * scale, 20 + (H - ty - 0.4) * scale);
+            ctx.lineTo(20 + tx * scale, 20 + (H - ty + 0.4) * scale);
+            ctx.stroke();
+            ctx.fillStyle = 'rgba(210,0,0,0.12)';
+            ctx.beginPath();
+            ctx.arc(20 + tx * scale, 20 + (H - ty) * scale, 0.3 * scale, 0, 2 * Math.PI);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillText(`🎭 ${state.talent.name}`, 20 + tx * scale, 20 + (H - ty - 0.5) * scale);
+
+            // Lights
+            const lights = [state.lights.key, state.lights.fill, state.lights.back];
+            const labels = ['Key', 'Fill', 'Back'];
+            for (let i = 0; i < lights.length; i++) {
+                const l = lights[i];
+                if (i > 0 && !l.on) continue;
+                const color = kelvinToColor(l.kelvin);
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(20 + l.pos.x * scale, 20 + (H - l.pos.y) * scale, 0.3 * scale, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.fillStyle = '#000';
+                ctx.fillText('💡 ' + labels[i], 20 + l.pos.x * scale, 20 + (H - l.pos.y - 0.4) * scale);
+
+                // Beam to talent (for key)
+                if (i === 0) {
+                    ctx.strokeStyle = color;
+                    ctx.beginPath();
+                    ctx.moveTo(20 + l.pos.x * scale, 20 + (H - l.pos.y) * scale);
+                    ctx.lineTo(20 + tx * scale, 20 + (H - ty) * scale);
+                    ctx.stroke();
+                }
+            }
+
+            // Distances
+            const camDist = Math.hypot(camX - tx, camY - ty);
+            const keyDist = Math.hypot(state.lights.key.pos.x - tx, state.lights.key.pos.y - ty);
+            ctx.fillText(`C→T: ${convertDist(camDist).toFixed(1)} ${state.units}`, 20, 20 + (H + 1) * scale);
+            ctx.fillText(`K→T: ${convertDist(keyDist).toFixed(1)} ${state.units}`, 20 + 100, 20 + (H + 1) * scale);
+        }
+
+        // Update displays
+        function updateDisplays() {
+            document.getElementById('fovDisplay').textContent = `FOV: ${calculateFOV().toFixed(0)}°`;
+            const shutterDenom = state.video.fps * 2;  // 180° rule
+            document.getElementById('shutterDisplay').textContent = `Shutter: 1/${shutterDenom}s`;
+            const keyIntAtTalent = calculateIntensityAtPoint(state.lights.key, state.talent.pos);
+            const fillIntAtTalent = calculateIntensityAtPoint(state.lights.fill, state.talent.pos);
+            document.getElementById('ratioDisplay').textContent = `Ratio: ${calculateRatio(keyIntAtTalent, fillIntAtTalent)}`;
+            document.getElementById('fstopDisplay').textContent = `Suggested f-stop: ${calculateFstop(state.lights.key.intensity, state.video.iso, shutterDenom, state.video.nd)}`;
+        }
+
+        // Automation: Balance
+        window.autoBalanceLights = function() {
+            const keyInt = calculateIntensityAtPoint(state.lights.key, state.talent.pos);
+            state.lights.fill.intensity = (keyInt / 3) * state.lights.fill.pos.distToTalent || 40;  // Approx for 3:1
+            updateAll();
+        };
+
+        // Export
+        window.exportJSON = function() {
+            const blob = new Blob([JSON.stringify(state, null, 2)], {type: 'application/json'});
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'previz-setup.json';
+            a.click();
+        };
+
+        // Event listeners (acceleration: real-time)
+        const inputs = document.querySelectorAll('#sidebar input, #sidebar select');
+        inputs.forEach(input => {
+            input.addEventListener('input', () => {
+                // Update state from inputs
+                if (input.id === 'focalLength') state.camera.focalLength = parseFloat(input.value);
+                if (input.id === 'pan') state.camera.pan = parseFloat(input.value);
+                if (input.id === 'dolly') state.camera.dolly = parseFloat(input.value);
+                if (input.id === 'fps') state.video.fps = parseFloat(input.value);
+                if (input.id === 'iso') state.video.iso = parseFloat(input.value);
+                if (input.id === 'nd') state.video.nd = parseFloat(input.value);
+                if (input.id === 'keyIntensity') state.lights.key.intensity = parseFloat(input.value);
+                if (input.id === 'keyKelvin') state.lights.key.kelvin = parseFloat(input.value);
+                if (input.id === 'keyX') state.lights.key.pos.x = parseFloat(input.value);
+                if (input.id === 'fillOn') state.lights.fill.on = input.checked;
+                if (input.id === 'fillIntensity') state.lights.fill.intensity = parseFloat(input.value);
+                if (input.id === 'fillKelvin') state.lights.fill.kelvin = parseFloat(input.value);
+                if (input.id === 'backOn') state.lights.back.on = input.checked;
+                if (input.id === 'backIntensity') state.lights.back.intensity = parseFloat(input.value);
+                if (input.id === 'backKelvin') state.lights.back.kelvin = parseFloat(input.value);
+                if (input.id === 'talentName') state.talent.name = input.value;
+                if (input.id === 'talentX') state.talent.pos.x = parseFloat(input.value);
+                if (input.id === 'talentY') state.talent.pos.y = parseFloat(input.value);
+                if (input.id === 'units') state.units = input.value;
+                if (input.id === 'stageWidth') state.stage.width = parseFloat(input.value);
+                if (input.id === 'stageDepth') state.stage.depth = parseFloat(input.value);
+
+                // Adjust ranges for units
+                if (state.units === 'ft') {
+                    document.getElementById('dolly').max = 29.5;
+                    document.getElementById('keyX').max = 29.5;
+                    document.getElementById('talentX').max = 29.5;
+                    document.getElementById('talentY').max = 19.5;
+                    // Convert state to ft if needed
+                } else {
+                    // To m
+                }
+
+                localStorage.setItem('previzState', JSON.stringify(state));
+                updateAll();
+            });
+        });
+
+        // Load from storage
+        const saved = localStorage.getItem('previzState');
+        if (saved) state = JSON.parse(saved);
+
+        // Initial update
+        function updateAll() {
+            updateDisplays();
+            drawFloorPlan();
+        }
+        updateAll();
+
+        // Dragging (for stress/interactivity)
+        const canvas = document.getElementById('floorPlan');
+        let dragging = null;
+        canvas.addEventListener('mousedown', e => {
+            const rect = canvas.getBoundingClientRect();
+            const x = (e.clientX - rect.left - 20) / scale;
+            const y = state.stage.depth - (e.clientY - rect.top - 20) / scale;  // Invert Y
+            if (Math.hypot(x - state.talent.pos.x, y - state.talent.pos.y) < 0.5) dragging = 'talent';
+            // Add more draggable if needed
+        });
+        canvas.addEventListener('mousemove', e => {
+            if (!dragging) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = (e.clientX - rect.left - 20) / scale;
+            const y = state.stage.depth - (e.clientY - rect.top - 20) / scale;
+            if (dragging === 'talent') {
+                state.talent.pos.x = Math.max(0.5, Math.min(state.stage.width - 0.5, x));
+                state.talent.pos.y = Math.max(0.5, Math.min(state.stage.depth - 0.5, y));
+            }
+            updateAll();
+        });
+        canvas.addEventListener('mouseup', () => dragging = null);
+    </script>
+</body>
+</html>
